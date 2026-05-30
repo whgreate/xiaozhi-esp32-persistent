@@ -111,6 +111,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     websocket_->OnData([this](const char* data, size_t len, bool binary) {
         if (binary) {
+            ESP_LOGI(TAG, "RX binary %d bytes", (int)len);
             if (on_incoming_audio_ != nullptr) {
                 if (version_ == 2) {
                     BinaryProtocol2* bp2 = (BinaryProtocol2*)data;
@@ -146,6 +147,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
                 }
             }
         } else {
+            ESP_LOGI(TAG, "RX text: %s", data);
             // Parse JSON data
             auto root = cJSON_Parse(data);
             auto type = cJSON_GetObjectItem(root, "type");

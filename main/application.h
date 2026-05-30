@@ -145,6 +145,8 @@ private:
     TaskHandle_t activation_task_handle_ = nullptr;
     esp_timer_handle_t ping_timer_handle_ = nullptr;
     std::string server_speak_text_;
+    bool is_server_push_speaking_ = false;  // true when Speaking was triggered by server push
+    bool user_initiated_conversation_ = false;  // true when device sent listen/start or wake word
 
 
     // Event handlers

@@ -49,8 +49,7 @@ Application::Application() {
     esp_timer_create_args_t ping_timer_args = {
         .callback = [](void* arg) {
             Application* app = (Application*)arg;
-            if (app->protocol_ && app->protocol_->IsAudioChannelOpened() &&
-                app->GetDeviceState() == kDeviceStateIdle) {
+            if (app->protocol_ && app->protocol_->IsAudioChannelOpened()) {
                 app->protocol_->SendPing();
             }
         },
@@ -549,8 +548,22 @@ void Application::InitializeProtocol() {
     });
     
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+        auto state = GetDeviceState();
+        if (state == kDeviceStateSpeaking) {
+            // Accept audio from the current speaking session (normal conversation or ongoing push)
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
+        } else if (state == kDeviceStateIdle) {
+            // Audio arrived while idle → server-initiated push, auto-trigger Speaking
+            ESP_LOGI(TAG, "Server push: audio in idle, auto-enter speaking");
+            is_server_push_speaking_ = true;
+            Schedule([this]() {
+                aborted_ = false;
+                SetDeviceState(kDeviceStateSpeaking);
+            });
+            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+        } else {
+            // Listening / Connecting — device is busy, drop push audio
+            ESP_LOGW(TAG, "Audio DROPPED: state=%d (device busy)", (int)state);
         }
     });
     
@@ -587,16 +600,26 @@ void Application::InitializeProtocol() {
         if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
+                // If device didn't initiate this conversation, it's a server push
+                if (!user_initiated_conversation_) {
+                    is_server_push_speaking_ = true;
+                }
+                ESP_LOGI(TAG, "tts start: state=%d user_init=%d push=%d",
+                    (int)GetDeviceState(), (int)user_initiated_conversation_, (int)is_server_push_speaking_);
                 Schedule([this]() {
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                bool was_push = is_server_push_speaking_;
+                is_server_push_speaking_ = false;
+                Schedule([this, was_push]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop) {
+                        if (was_push || listening_mode_ == kListeningModeManualStop) {
+                            // Server push ends → back to idle
                             SetDeviceState(kDeviceStateIdle);
                         } else {
+                            // Normal conversation ends → back to listening
                             SetDeviceState(kDeviceStateListening);
                         }
                     }
@@ -665,7 +688,10 @@ void Application::InitializeProtocol() {
             }
 #endif
         } else if (strcmp(type->valuestring, "speak") == 0) {
-            // Server-initiated speech push
+            // Server-initiated speech push.
+            // Set flag immediately (in WebSocket callback) so audio packets
+            // arriving right after are not dropped by OnIncomingAudio.
+            is_server_push_speaking_ = true;
             auto text = cJSON_GetObjectItem(root, "text");
             std::string speak_text = cJSON_IsString(text) ? text->valuestring : "";
             Schedule([this, speak_text]() {
@@ -857,8 +883,8 @@ void Application::HandleWakeWordDetectedEvent() {
         audio_service_.EncodeWakeWord();
         auto wake_word = audio_service_.GetLastWakeWord();
 
+        SetDeviceState(kDeviceStateConnecting);
         if (!protocol_->IsAudioChannelOpened()) {
-            SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update),
             // then continue with OpenAudioChannel which may block for ~1 second
             Schedule([this, wake_word]() {
@@ -866,7 +892,7 @@ void Application::HandleWakeWordDetectedEvent() {
             });
             return;
         }
-        // Channel already opened, continue directly
+        // Channel already opened (persistent), continue directly
         ContinueWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
@@ -922,6 +948,7 @@ void Application::HandleServerSpeakEvent() {
     }
     // Switch to Speaking — server will follow with tts/start + audio + tts/stop
     aborted_ = false;
+    is_server_push_speaking_ = true;
     SetDeviceState(kDeviceStateSpeaking);
 }
 
@@ -942,6 +969,8 @@ void Application::HandleStateChangedEvent() {
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
+            user_initiated_conversation_ = false;  // Reset for next interaction
+            is_server_push_speaking_ = false;
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1010,6 +1039,7 @@ void Application::AbortSpeaking(AbortReason reason) {
 
 void Application::SetListeningMode(ListeningMode mode) {
     listening_mode_ = mode;
+    user_initiated_conversation_ = true;  // Device is initiating, not server push
     SetDeviceState(kDeviceStateListening);
 }
 
@@ -1091,15 +1121,15 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     if (state == kDeviceStateIdle) {
         audio_service_.EncodeWakeWord();
 
+        SetDeviceState(kDeviceStateConnecting);
         if (!protocol_->IsAudioChannelOpened()) {
-            SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this, wake_word]() {
                 ContinueWakeWordInvoke(wake_word);
             });
             return;
         }
-        // Channel already opened, continue directly
+        // Channel already opened (persistent), continue directly
         ContinueWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking) {
         Schedule([this]() {
