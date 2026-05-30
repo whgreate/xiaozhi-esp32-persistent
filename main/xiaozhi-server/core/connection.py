@@ -213,6 +213,10 @@ class ConnectionHandler:
             # 认证通过,继续处理
             self.websocket = ws
 
+            # 注册到连接表
+            if self.server and self.device_id:
+                self.server.register_connection(self.device_id, self)
+
             # 检查是否来自MQTT连接
             request_path = ws.request.path
             self.conn_from_mqtt_gateway = request_path.endswith("?from=mqtt_gateway")
@@ -250,6 +254,9 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).error(f"Connection error: {str(e)}-{stack_trace}")
             return
         finally:
+            # 从连接表注销
+            if self.server and self.device_id:
+                self.server.unregister_connection(self.device_id)
             try:
                 await self._save_and_close(ws)
             except Exception as final_error:
@@ -1542,6 +1549,44 @@ class ConnectionHandler:
             self.close_after_chat = True
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"Chat and close error: {str(e)}")
+
+    async def speak_text(self, text: str):
+        """服务端主动推送语音，复用现有 TTS 流程"""
+        # 等待 TTS 初始化完成（连接建立后异步初始化）
+        for _ in range(30):
+            if self.tts is not None:
+                break
+            await asyncio.sleep(0.1)
+
+        if self.tts is None:
+            raise RuntimeError("TTS 未初始化，设备可能刚连接，请稍后重试")
+
+        self.client_abort = False
+        current_sentence_id = str(uuid.uuid4().hex)
+        self.sentence_id = current_sentence_id
+
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=current_sentence_id,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=current_sentence_id,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT,
+                content_detail=text,
+            )
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=current_sentence_id,
+                sentence_type=SentenceType.LAST,
+                content_type=ContentType.ACTION,
+            )
+        )
 
     async def _check_timeout(self):
         """检查连接超时"""

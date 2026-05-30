@@ -68,6 +68,17 @@ class WebSocketServer:
         expire_seconds = auth_config.get("expire_seconds", None)
         self.auth = AuthManager(secret_key=secret_key, expire_seconds=expire_seconds)
 
+        # 活跃设备连接表，key=device_id, value=ConnectionHandler
+        self.active_connections: dict = {}
+
+    def register_connection(self, device_id: str, conn) -> None:
+        self.active_connections[device_id] = conn
+        self.logger.bind(tag=TAG).info(f"设备已注册连接表: {device_id}，当前在线: {len(self.active_connections)}")
+
+    def unregister_connection(self, device_id: str) -> None:
+        self.active_connections.pop(device_id, None)
+        self.logger.bind(tag=TAG).info(f"设备已移除连接表: {device_id}，当前在线: {len(self.active_connections)}")
+
     async def start(self):
         server_config = self.config["server"]
         host = server_config.get("ip", "0.0.0.0")

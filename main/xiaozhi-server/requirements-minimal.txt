@@ -1,0 +1,50 @@
+# 精简版：不含 torch/funasr，使用云端 ASR（Groq Whisper）和 DeepSeek LLM
+# Python 3.12 compatible
+
+# WebSocket 服务（版本锁定，cozepy 要求 <15）
+websockets==14.2
+
+# 核心音频
+opuslib_next==1.1.5
+pydub==0.25.1
+
+# VAD（silero 6.x 用 ONNX，不需要 torch）
+silero_vad==6.1.0
+
+# LLM / ASR（均走 OpenAI 兼容接口）
+openai==2.8.1
+
+# TTS
+edge_tts==7.2.6
+
+# HTTP 服务（OTA 接口）
+aiohttp==3.13.2
+aiohttp_cors==0.8.1
+
+# 工具库
+httpx==0.28.1
+ormsgpack==1.12.0
+ruamel.yaml==0.18.16
+loguru==0.7.3
+requests==2.32.5
+pyyml==0.0.2
+bs4==0.0.2
+chardet==5.2.0
+cnlunar==0.2.0
+PySocks==1.7.1
+PyJWT==2.10.1
+psutil==7.1.3
+portalocker==3.2.0
+Jinja2==3.1.6
+aioconsole==0.8.2
+markitdown==0.1.3
+
+# MCP 支持
+mcp==1.22.0
+mcp-proxy==0.10.0
+
+# 记忆（nomem 不需要，但保留接口）
+# mem0ai / powermem 不装
+
+# numpy（silero_vad 需要）
+numpy==1.26.4

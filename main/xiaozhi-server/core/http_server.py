@@ -1,3 +1,4 @@
+import json
 import asyncio
 from aiohttp import web
 from config.logger import setup_logging
@@ -8,11 +9,58 @@ TAG = __name__
 
 
 class SimpleHttpServer:
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, ws_server=None):
         self.config = config
+        self.ws_server = ws_server
         self.logger = setup_logging()
         self.ota_handler = OTAHandler(config)
         self.vision_handler = VisionHandler(config)
+
+    async def handle_push(self, request):
+        """POST /xiaozhi/push — 服务端主动向设备推送语音"""
+        try:
+            data = await request.json()
+        except Exception:
+            return web.Response(
+                text=json.dumps({"error": "invalid JSON"}),
+                content_type="application/json", status=400
+            )
+
+        device_id = data.get("device_id", "").strip()
+        text = data.get("text", "").strip()
+
+        if not device_id or not text:
+            return web.Response(
+                text=json.dumps({"error": "device_id and text are required"}),
+                content_type="application/json", status=400
+            )
+
+        if self.ws_server is None:
+            return web.Response(
+                text=json.dumps({"error": "ws_server not available"}),
+                content_type="application/json", status=500
+            )
+
+        conn = self.ws_server.active_connections.get(device_id)
+        if conn is None:
+            return web.Response(
+                text=json.dumps({"error": "device not connected", "device_id": device_id}),
+                content_type="application/json", status=404
+            )
+
+        try:
+            await conn.speak_text(text)
+            self.logger.bind(tag=TAG).info(f"推送语音成功 → {device_id}: {text}")
+            return web.Response(
+                text=json.dumps({"success": True, "device_id": device_id, "text": text}),
+                content_type="application/json"
+            )
+        except Exception as e:
+            self.logger.bind(tag=TAG).error(f"推送语音失败 → {device_id}: {e}")
+            return web.Response(
+                text=json.dumps({"error": str(e)}),
+                content_type="application/json", status=500
+            )
 
     def _get_websocket_url(self, local_ip: str, port: int) -> str:
         """获取websocket地址
@@ -72,6 +120,8 @@ class SimpleHttpServer:
                         web.options(
                             "/mcp/vision/explain", self.vision_handler.handle_options
                         ),
+                        # 服务端主动推送语音接口
+                        web.post("/xiaozhi/push", self.handle_push),
                     ]
                 )
 
