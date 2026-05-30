@@ -44,12 +44,32 @@ Application::Application() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    // Ping timer: sends keepalive every 30s when persistently connected
+    esp_timer_create_args_t ping_timer_args = {
+        .callback = [](void* arg) {
+            Application* app = (Application*)arg;
+            if (app->protocol_ && app->protocol_->IsAudioChannelOpened() &&
+                app->GetDeviceState() == kDeviceStateIdle) {
+                app->protocol_->SendPing();
+            }
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "ping_timer",
+        .skip_unhandled_events = true
+    };
+    esp_timer_create(&ping_timer_args, &ping_timer_handle_);
 }
 
 Application::~Application() {
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
+    }
+    if (ping_timer_handle_ != nullptr) {
+        esp_timer_stop(ping_timer_handle_);
+        esp_timer_delete(ping_timer_handle_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -166,7 +186,7 @@ void Application::Run() {
     // Set the priority of the main task to 10
     vTaskPrioritySet(nullptr, 10);
 
-    const EventBits_t ALL_EVENTS = 
+    const EventBits_t ALL_EVENTS =
         MAIN_EVENT_SCHEDULE |
         MAIN_EVENT_SEND_AUDIO |
         MAIN_EVENT_WAKE_WORD_DETECTED |
@@ -179,7 +199,8 @@ void Application::Run() {
         MAIN_EVENT_START_LISTENING |
         MAIN_EVENT_STOP_LISTENING |
         MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED;
+        MAIN_EVENT_STATE_CHANGED |
+        MAIN_EVENT_SERVER_SPEAK;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -243,6 +264,10 @@ void Application::Run() {
             for (auto& task : tasks) {
                 task();
             }
+        }
+
+        if (bits & MAIN_EVENT_SERVER_SPEAK) {
+            HandleServerSpeakEvent();
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
@@ -316,6 +341,36 @@ void Application::HandleActivationDoneEvent() {
     ota_.reset();
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+
+    // Establish persistent WebSocket connection
+    OpenPersistentChannel();
+}
+
+void Application::OpenPersistentChannel() {
+    if (!protocol_) {
+        ESP_LOGE(TAG, "Protocol not initialized, cannot open persistent channel");
+        return;
+    }
+    if (protocol_->IsAudioChannelOpened()) {
+        ESP_LOGI(TAG, "Persistent channel already open");
+        return;
+    }
+    xTaskCreate([](void* arg) {
+        Application* app = static_cast<Application*>(arg);
+        ESP_LOGI(TAG, "Opening persistent channel...");
+        if (app->protocol_->OpenAudioChannel()) {
+            ESP_LOGI(TAG, "Persistent channel opened");
+            // Start ping timer: 30s interval
+            esp_timer_start_periodic(app->ping_timer_handle_, 30ULL * 1000 * 1000);
+        } else {
+            ESP_LOGE(TAG, "Failed to open persistent channel, will retry in 10s");
+            vTaskDelay(pdMS_TO_TICKS(10000));
+            if (app->GetDeviceState() == kDeviceStateIdle) {
+                app->OpenPersistentChannel();
+            }
+        }
+        vTaskDelete(NULL);
+    }, "open_chan", 4096, this, 2, nullptr);
 }
 
 void Application::ActivationTask() {
@@ -513,6 +568,16 @@ void Application::InitializeProtocol() {
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
+            // Server disconnected us — reconnect after 5s
+            ESP_LOGW(TAG, "Audio channel closed, will reconnect in 5s");
+            xTaskCreate([](void* arg) {
+                vTaskDelay(pdMS_TO_TICKS(5000));
+                Application* app = static_cast<Application*>(arg);
+                if (app->GetDeviceState() == kDeviceStateIdle && app->protocol_) {
+                    app->OpenPersistentChannel();
+                }
+                vTaskDelete(NULL);
+            }, "reconnect", 4096, this, 2, nullptr);
         });
     });
     
@@ -599,6 +664,14 @@ void Application::InitializeProtocol() {
                 ESP_LOGW(TAG, "Invalid custom message format: missing payload");
             }
 #endif
+        } else if (strcmp(type->valuestring, "speak") == 0) {
+            // Server-initiated speech push
+            auto text = cJSON_GetObjectItem(root, "text");
+            std::string speak_text = cJSON_IsString(text) ? text->valuestring : "";
+            Schedule([this, speak_text]() {
+                server_speak_text_ = speak_text;
+                xEventGroupSetBits(event_group_, MAIN_EVENT_SERVER_SPEAK);
+            });
         } else {
             ESP_LOGW(TAG, "Unknown message type: %s", type->valuestring);
         }
@@ -704,7 +777,9 @@ void Application::HandleToggleChatEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-        protocol_->CloseAudioChannel();
+        // Persistent connection: stop listening but keep channel alive
+        protocol_->SendStopListening();
+        SetDeviceState(kDeviceStateIdle);
     }
 }
 
@@ -831,6 +906,25 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 #endif
 }
 
+void Application::HandleServerSpeakEvent() {
+    if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+        ESP_LOGW(TAG, "Server speak: channel not open, ignored");
+        return;
+    }
+    if (GetDeviceState() != kDeviceStateIdle) {
+        ESP_LOGW(TAG, "Server speak: device busy (state=%d), ignored", (int)GetDeviceState());
+        return;
+    }
+    ESP_LOGI(TAG, "Server speak: %s", server_speak_text_.c_str());
+    auto display = Board::GetInstance().GetDisplay();
+    if (!server_speak_text_.empty()) {
+        display->SetChatMessage("assistant", server_speak_text_.c_str());
+    }
+    // Switch to Speaking — server will follow with tts/start + audio + tts/stop
+    aborted_ = false;
+    SetDeviceState(kDeviceStateSpeaking);
+}
+
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
@@ -921,6 +1015,9 @@ void Application::SetListeningMode(ListeningMode mode) {
 
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
+    if (ping_timer_handle_) {
+        esp_timer_stop(ping_timer_handle_);
+    }
     // Disconnect the audio channel
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
         protocol_->CloseAudioChannel();
@@ -1008,10 +1105,12 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
         Schedule([this]() {
             AbortSpeaking(kAbortReasonNone);
         });
-    } else if (state == kDeviceStateListening) {   
+    } else if (state == kDeviceStateListening) {
         Schedule([this]() {
             if (protocol_) {
-                protocol_->CloseAudioChannel();
+                // Persistent connection: stop listening but keep channel alive
+                protocol_->SendStopListening();
+                SetDeviceState(kDeviceStateIdle);
             }
         });
     }
@@ -1022,10 +1121,7 @@ bool Application::CanEnterSleepMode() {
         return false;
     }
 
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        return false;
-    }
-
+    // Persistent connection: allow idle sleep even when channel is open
     if (!audio_service_.IsIdle()) {
         return false;
     }
